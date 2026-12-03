@@ -9,8 +9,9 @@
 ## 提交
 
 - 代码与回归测试（本仓库）：https://github.com/XiaoZi-Li/tgoskits/commit/751ec2ee838ad0ade381b2bd139482bdb820a9d5
-- 依赖改动（smoltcp）：https://github.com/XiaoZi-Li/smoltcp/commit/ad6b3a9fe584cdc672aa37f5c093c4d5db878f0f
-- 依赖版本已固定在本仓库 `Cargo.toml` 的 `[patch.crates-io]` 和 `Cargo.lock` 中。
+- 依赖改动已 vendored 到本仓库 `vendor/smoltcp`，随分支提交，无需访问外部仓库。
+- 上游改动参考（可选）：https://github.com/XiaoZi-Li/smoltcp/commit/ad6b3a9fe584cdc672aa37f5c093c4d5db878f0f
+- `Cargo.toml` 的 `[patch.crates-io]` 指向 `vendor/smoltcp`，`Cargo.lock` 已更新，`cargo test --locked` 不需要联网拉取 smoltcp。
 
 ## 环境
 

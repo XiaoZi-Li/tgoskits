@@ -366,4 +366,4 @@ kmod-tools = "0.3"
 kprobe = "0.6"
 
 [patch.crates-io]
-smoltcp = { git = "https://github.com/XiaoZi-Li/smoltcp.git", rev = "c8ac05f36695697ad648e666b24a5f47ed440b46" }
+smoltcp = { path = "vendor/smoltcp" }
