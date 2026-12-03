@@ -2760,7 +2760,7 @@ mod ipv4_fragment_tests {
 
     use super::*;
     use crate::{
-        consts::{UDP_RX_BUF_LEN, UDP_TX_BUF_LEN},
+        consts::{UDP_RX_BUF_LEN, UDP_RX_BUF_MAX, UDP_RX_META_LEN, UDP_TX_BUF_LEN},
         device::{EthernetDevice, EthernetFramePort, NetDeviceResult, ProtocolEthernetFrame},
         ip_tos::{EgressIpTosKey, clear_egress_ip_tos, set_egress_ip_tos},
         rx_meta::{ReceivedTrafficClass, received_traffic_class},
@@ -2771,6 +2771,9 @@ mod ipv4_fragment_tests {
         frames: VecDeque<ProtocolEthernetFrame>,
         emitted: Vec<Vec<u8>>,
         stalls: usize,
+        /// `true` delivers frames in send order; the default reverses them to
+        /// exercise out-of-order reassembly.
+        fifo: bool,
     }
 
     struct Port {
@@ -2796,7 +2799,11 @@ mod ipv4_fragment_tests {
             }
             wire.emitted.push(frame.packet().to_vec());
             // Reverse each emitted burst to exercise out-of-order reassembly.
-            wire.frames.push_front(frame.clone());
+            if wire.fifo {
+                wire.frames.push_back(frame.clone());
+            } else {
+                wire.frames.push_front(frame.clone());
+            }
             Ok(())
         }
 
@@ -2841,12 +2848,36 @@ mod ipv4_fragment_tests {
         }
 
         fn socket(&mut self, port: u16) -> SocketHandle {
+            self.socket_with(port, UDP_RX_BUF_LEN, 8, UDP_RX_BUF_LEN)
+        }
+
+        fn socket_with(
+            &mut self,
+            port: u16,
+            rx_payload: usize,
+            rx_meta: usize,
+            rx_limit: usize,
+        ) -> SocketHandle {
             let mut socket = udp::Socket::new(
-                udp::PacketBuffer::new(vec![udp::PacketMetadata::EMPTY; 8], vec![0; UDP_RX_BUF_LEN]),
+                udp::PacketBuffer::new(
+                    vec![udp::PacketMetadata::EMPTY; rx_meta],
+                    vec![0; rx_payload],
+                ),
                 udp::PacketBuffer::new(vec![udp::PacketMetadata::EMPTY; 8], vec![0; UDP_TX_BUF_LEN]),
             );
+            socket.set_recv_limit(rx_limit);
             socket.bind(port).unwrap();
             self.sockets.add(socket)
+        }
+
+        fn drain_plain(&mut self, handle: SocketHandle) -> Vec<(u16, Vec<u8>)> {
+            let socket = self.sockets.get_mut::<udp::Socket>(handle);
+            let mut received = Vec::new();
+            while socket.can_recv() {
+                let (bytes, meta) = socket.recv().unwrap();
+                received.push((meta.endpoint.port, bytes.to_vec()));
+            }
+            received
         }
 
         fn poll(&mut self, timestamp: Instant) {
@@ -2965,6 +2996,176 @@ mod ipv4_fragment_tests {
             let payload_mtu = (STANDARD_MTU - 20) / 8 * 8;
             let expected_fragments: usize = lengths.into_iter().map(|len| (len + 8).div_ceil(payload_mtu)).sum();
             assert_eq!(udp_fragments, expected_fragments, "backpressure duplicated or lost a fragment");
+        }
+    }
+
+    fn payload_for(seq: usize, len: usize) -> Vec<u8> {
+        let mut payload: Vec<u8> = (0..len)
+            .map(|offset| (seq.wrapping_mul(31).wrapping_add(offset)) as u8)
+            .collect();
+        payload[..4].copy_from_slice(&(seq as u32).to_be_bytes());
+        payload
+    }
+
+    fn seq_of(payload: &[u8]) -> u32 {
+        u32::from_be_bytes([payload[0], payload[1], payload[2], payload[3]])
+    }
+
+    fn send_batch(
+        sender: &mut Endpoint,
+        receiver: &mut Endpoint,
+        sender_handle: SocketHandle,
+        destination: Ipv4Address,
+        port: u16,
+        count: usize,
+        payload_len: usize,
+        start_tick: usize,
+    ) -> Vec<Vec<u8>> {
+        let mut expected = Vec::with_capacity(count);
+        let mut sent = 0;
+        let mut settle = 0;
+        for tick in 0..4096 {
+            while sent < count {
+                let payload = payload_for(sent, payload_len);
+                let meta = udp::UdpMetadata::from(IpEndpoint::new(destination.into(), port));
+                match sender
+                    .sockets
+                    .get_mut::<udp::Socket>(sender_handle)
+                    .send_slice(&payload, meta)
+                {
+                    Ok(()) => {
+                        expected.push(payload);
+                        sent += 1;
+                    }
+                    Err(_) => break,
+                }
+            }
+            let now = Instant::from_millis((start_tick + tick) as i64);
+            sender.poll(now);
+            receiver.poll(now);
+            if sent == count {
+                settle += 1;
+                if settle >= 64 {
+                    break;
+                }
+            }
+        }
+        assert_eq!(sent, count, "failed to enqueue the full batch");
+        expected
+    }
+
+    #[test]
+    fn udp_receive_budget_is_per_socket_and_exceeds_64k_for_large_socket() {
+        let outbound = Arc::new(RawSpinLock::new(Wire { fifo: true, ..Wire::default() }));
+        let inbound = Arc::new(RawSpinLock::new(Wire { fifo: true, ..Wire::default() }));
+        let mut sender = Endpoint::new(2, Arc::clone(&inbound), Arc::clone(&outbound));
+        let mut receiver = Endpoint::new(3, Arc::clone(&outbound), Arc::clone(&inbound));
+        let destination = Ipv4Address::new(10, 0, 0, 3);
+        let small_port = 48001;
+        let large_port = 48002;
+        let small = receiver.socket_with(small_port, UDP_RX_BUF_MAX, UDP_RX_META_LEN, 16 * 1024);
+        let large = receiver.socket_with(large_port, UDP_RX_BUF_MAX, UDP_RX_META_LEN, 256 * 1024);
+        let sender_handle = sender.socket(47001);
+        let count = 100;
+        let payload_len = 1000;
+
+        let expected_small = send_batch(
+            &mut sender,
+            &mut receiver,
+            sender_handle,
+            destination,
+            small_port,
+            count,
+            payload_len,
+            0,
+        );
+        let expected_large = send_batch(
+            &mut sender,
+            &mut receiver,
+            sender_handle,
+            destination,
+            large_port,
+            count,
+            payload_len,
+            4096,
+        );
+
+        let small_msgs = receiver.drain_plain(small);
+        let large_msgs = receiver.drain_plain(large);
+
+        let small_bytes: usize = small_msgs.iter().map(|(_, payload)| payload.len()).sum();
+        let large_bytes: usize = large_msgs.iter().map(|(_, payload)| payload.len()).sum();
+        assert_eq!(small_msgs.len(), 16, "small socket packet count");
+        assert_eq!(small_bytes, 16_000, "small socket payload bytes");
+        assert_eq!(large_msgs.len(), count, "large socket packet count");
+        assert_eq!(large_bytes, 100_000, "large socket payload bytes");
+        assert!(small_bytes <= 16 * 1024, "small budget queued {small_bytes} bytes");
+        assert!(large_bytes > 64 * 1024, "large budget queued only {large_bytes} bytes");
+        assert_eq!(large_msgs.len(), count, "large socket dropped packets");
+        assert!(small_msgs.len() < count, "small socket accepted the whole batch");
+        for (index, (_, payload)) in small_msgs.iter().enumerate() {
+            assert_eq!(seq_of(payload), index as u32, "small packet order at {index}");
+            assert_eq!(payload, &expected_small[index], "small packet content at {index}");
+        }
+        for (index, (_, payload)) in large_msgs.iter().enumerate() {
+            assert_eq!(seq_of(payload), index as u32, "large packet order at {index}");
+            assert_eq!(payload, &expected_large[index], "large packet content at {index}");
+        }
+    }
+
+    #[test]
+    fn udp_receive_budget_shrink_keeps_queued_packets_and_limits_new_ones() {
+        let outbound = Arc::new(RawSpinLock::new(Wire { fifo: true, ..Wire::default() }));
+        let inbound = Arc::new(RawSpinLock::new(Wire { fifo: true, ..Wire::default() }));
+        let mut sender = Endpoint::new(2, Arc::clone(&inbound), Arc::clone(&outbound));
+        let mut receiver = Endpoint::new(3, Arc::clone(&outbound), Arc::clone(&inbound));
+        let destination = Ipv4Address::new(10, 0, 0, 3);
+        let port = 48003;
+        let handle = receiver.socket_with(port, UDP_RX_BUF_MAX, UDP_RX_META_LEN, 256 * 1024);
+        let sender_handle = sender.socket(47002);
+        let payload_len = 1000;
+        let count = 40;
+
+        let first_expected = send_batch(
+            &mut sender,
+            &mut receiver,
+            sender_handle,
+            destination,
+            port,
+            count,
+            payload_len,
+            0,
+        );
+        receiver
+            .sockets
+            .get_mut::<udp::Socket>(handle)
+            .set_recv_limit(16 * 1024);
+        let first = receiver.drain_plain(handle);
+        assert_eq!(first.len(), count, "shrink dropped already queued packets");
+        let first_bytes: usize = first.iter().map(|(_, payload)| payload.len()).sum();
+        assert_eq!(first_bytes, 40_000, "shrink changed queued payload bytes");
+        for (index, (_, payload)) in first.iter().enumerate() {
+            assert_eq!(seq_of(payload), index as u32, "first batch order at {index}");
+            assert_eq!(payload, &first_expected[index]);
+        }
+
+        let second_expected = send_batch(
+            &mut sender,
+            &mut receiver,
+            sender_handle,
+            destination,
+            port,
+            count,
+            payload_len,
+            4096,
+        );
+        let second = receiver.drain_plain(handle);
+        assert_eq!(second.len(), 16, "small budget did not limit new packets");
+        let second_bytes: usize = second.iter().map(|(_, payload)| payload.len()).sum();
+        assert_eq!(second_bytes, 16_000, "small budget payload bytes");
+        for (index, (_, payload)) in second.iter().enumerate() {
+            assert_eq!(seq_of(payload), index as u32, "second batch order at {index}");
+            assert_eq!(payload, &second_expected[index]);
         }
     }
 }

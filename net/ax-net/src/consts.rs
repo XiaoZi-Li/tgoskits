@@ -19,6 +19,13 @@ pub const TCP_RX_BUF_LEN: usize = 256 * 1024;
 pub const TCP_TX_BUF_LEN: usize = 256 * 1024;
 pub const UDP_RX_BUF_LEN: usize = 64 * 1024;
 pub const UDP_TX_BUF_LEN: usize = 64 * 1024;
+
+/// Upper bound for a per-socket UDP receive budget. The physical ring is
+/// allocated at this size so a socket can grow up to it without reallocating.
+pub const UDP_RX_BUF_MAX: usize = 256 * 1024;
+
+/// Number of packet metadata slots reserved for the UDP receive ring.
+pub const UDP_RX_META_LEN: usize = 512;
 pub const RAW_RX_BUF_LEN: usize = 64 * 1024;
 pub const RAW_TX_BUF_LEN: usize = 64 * 1024;
 pub const LISTEN_QUEUE_SIZE: usize = 512;

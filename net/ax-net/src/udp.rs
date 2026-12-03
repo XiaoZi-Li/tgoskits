@@ -27,7 +27,7 @@
 use alloc::{boxed::Box, sync::Arc, vec, vec::Vec};
 use core::{
     net::{IpAddr, Ipv4Addr, SocketAddr},
-    sync::atomic::{AtomicU8, Ordering},
+    sync::atomic::{AtomicU8, AtomicUsize, Ordering},
     task::Waker,
 };
 
@@ -48,7 +48,7 @@ use crate::{
     SOCKET_SET, SendFlags, SendOptions, Shutdown, SocketAddrEx, SocketDeferPollWake, SocketOps,
     addr::allocate_ephemeral_port,
     config::{DeviceBinding, InterfaceId},
-    consts::{UDP_RX_BUF_LEN, UDP_TX_BUF_LEN},
+    consts::{UDP_RX_BUF_LEN, UDP_RX_BUF_MAX, UDP_RX_META_LEN, UDP_TX_BUF_LEN},
     flush_egress,
     general::GeneralOptions,
     get_control, interface_by_id,
@@ -60,6 +60,18 @@ use crate::{
     request_poll,
     rx_meta::{ReceivedTrafficClass, received_traffic_class},
 };
+
+/// Linux `SOCK_MIN_RCVBUF` equivalent (2048 bytes plus one accounting unit).
+const SOCK_MIN_RCVBUF: usize = 2304;
+
+/// Applies Linux's SO_RCVBUF policy: double the request, then clamp it to the
+/// protocol minimum and the socket's physical ceiling.
+fn effective_receive_buffer(request: usize) -> usize {
+    request
+        .saturating_mul(2)
+        .max(SOCK_MIN_RCVBUF)
+        .min(UDP_RX_BUF_MAX)
+}
 
 const RCV_SHUTDOWN: u8 = 1;
 const SEND_SHUTDOWN: u8 = 2;
@@ -93,6 +105,8 @@ pub struct UdpSocket {
     peer_addr: Mutex<Option<(IpEndpoint, IpAddress)>>,
     /// Permanent shutdown bits, published before waking local waiters.
     shutdown_state: AtomicU8,
+    /// Effective per-socket receive budget reported by `getsockopt(SO_RCVBUF)`.
+    rx_capacity: AtomicUsize,
 
     /// Shared socket options and blocking helpers.
     general: GeneralOptions,
@@ -118,15 +132,21 @@ pub struct UdpSocket {
 impl UdpSocket {
     /// Creates a new UDP socket.
     pub fn new() -> Self {
+        let mut socket = smol::Socket::new(
+            smol::PacketBuffer::new(
+                vec![PacketMetadata::EMPTY; UDP_RX_META_LEN],
+                vec![0; UDP_RX_BUF_MAX],
+            ),
+            smol::PacketBuffer::new(vec![PacketMetadata::EMPTY; 256], vec![0; UDP_TX_BUF_LEN]),
+        );
+        socket.set_recv_limit(UDP_RX_BUF_LEN);
         Self {
-            handle: SOCKET_SET.add(smol::Socket::new(
-                smol::PacketBuffer::new(vec![PacketMetadata::EMPTY; 256], vec![0; UDP_RX_BUF_LEN]),
-                smol::PacketBuffer::new(vec![PacketMetadata::EMPTY; 256], vec![0; UDP_TX_BUF_LEN]),
-            )),
+            handle: SOCKET_SET.add(socket),
             bind_lock: Mutex::new(()),
             local_addr: Mutex::new(None),
             peer_addr: Mutex::new(None),
             shutdown_state: AtomicU8::new(0),
+            rx_capacity: AtomicUsize::new(UDP_RX_BUF_LEN),
 
             general: GeneralOptions::new(2, 2, 17), // SOCK_DGRAM
             poll_state: Arc::new(PollSet::new()),
@@ -352,7 +372,7 @@ impl Configurable for UdpSocket {
                 **size = UDP_TX_BUF_LEN;
             }
             O::ReceiveBuffer(size) => {
-                **size = UDP_RX_BUF_LEN;
+                **size = self.rx_capacity.load(Ordering::Relaxed);
             }
             O::Ipv4MulticastInterface(interface) => {
                 **interface = self.multicast.lock().output;
@@ -374,6 +394,13 @@ impl Configurable for UdpSocket {
         if let O::IpTos(tos) = option {
             self.general.set_ip_tos(*tos);
             self.sync_tracked_egress_ip_tos();
+            return Ok(true);
+        }
+
+        if let O::ReceiveBuffer(request) = option {
+            let effective = effective_receive_buffer(*request);
+            self.rx_capacity.store(effective, Ordering::Relaxed);
+            self.with_smol_socket(|socket| socket.set_recv_limit(effective));
             return Ok(true);
         }
 
@@ -898,4 +925,42 @@ fn max_payload_len(remote: IpAddress) -> usize {
         IpAddress::Ipv6(_) => u16::MAX as usize - 8,
     };
     protocol_limit.min(UDP_TX_BUF_LEN)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::options::{Configurable, GetSocketOption, SetSocketOption};
+
+    fn get_receive_buffer(socket: &UdpSocket) -> usize {
+        let mut value = 0;
+        socket
+            .get_option(GetSocketOption::ReceiveBuffer(&mut value))
+            .unwrap();
+        value
+    }
+
+    fn set_receive_buffer(socket: &UdpSocket, value: usize) {
+        socket
+            .set_option(SetSocketOption::ReceiveBuffer(&value))
+            .unwrap();
+    }
+
+    #[test]
+    fn receive_buffer_is_per_socket_and_matches_linux_readback() {
+        let a = UdpSocket::new();
+        let b = UdpSocket::new();
+
+        set_receive_buffer(&a, 8 * 1024);
+        set_receive_buffer(&b, 128 * 1024);
+        assert_eq!(get_receive_buffer(&a), 16 * 1024);
+        assert_eq!(get_receive_buffer(&b), 256 * 1024);
+
+        set_receive_buffer(&a, 32 * 1024);
+        assert_eq!(get_receive_buffer(&a), 64 * 1024);
+        assert_eq!(get_receive_buffer(&b), 256 * 1024);
+
+        set_receive_buffer(&a, 1024);
+        assert_eq!(get_receive_buffer(&a), 2304);
+    }
 }
