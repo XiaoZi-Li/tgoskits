@@ -3095,6 +3095,18 @@ mod ipv4_fragment_tests {
 
         let small_bytes: usize = small_msgs.iter().map(|(_, payload)| payload.len()).sum();
         let large_bytes: usize = large_msgs.iter().map(|(_, payload)| payload.len()).sum();
+        std::println!(
+            "8KiB 档 budget=16384 -> {} 条 / {} 字节 (上限 {} 字节)",
+            small_msgs.len(),
+            small_bytes,
+            16384
+        );
+        std::println!(
+            "128KiB 档 budget=262144 -> {} 条 / {} 字节 (超过旧上限 65536 字节: {})",
+            large_msgs.len(),
+            large_bytes,
+            large_bytes > 65536
+        );
         assert_eq!(small_msgs.len(), 16, "small socket packet count");
         assert_eq!(small_bytes, 16_000, "small socket payload bytes");
         assert_eq!(large_msgs.len(), count, "large socket packet count");
@@ -3144,6 +3156,11 @@ mod ipv4_fragment_tests {
         assert_eq!(first.len(), count, "shrink dropped already queued packets");
         let first_bytes: usize = first.iter().map(|(_, payload)| payload.len()).sum();
         assert_eq!(first_bytes, 40_000, "shrink changed queued payload bytes");
+        std::println!(
+            "缩容前已排队 -> {} 条 / {} 字节；缩到 budget=16384 后仍全部读出，顺序与内容不变",
+            first.len(),
+            first_bytes
+        );
         for (index, (_, payload)) in first.iter().enumerate() {
             assert_eq!(seq_of(payload), index as u32, "first batch order at {index}");
             assert_eq!(payload, &first_expected[index]);
@@ -3163,6 +3180,12 @@ mod ipv4_fragment_tests {
         assert_eq!(second.len(), 16, "small budget did not limit new packets");
         let second_bytes: usize = second.iter().map(|(_, payload)| payload.len()).sum();
         assert_eq!(second_bytes, 16_000, "small budget payload bytes");
+        std::println!(
+            "缩容后再发 {} 条 -> 只收下 {} 条 / {} 字节（新预算 16384 已生效）",
+            count,
+            second.len(),
+            second_bytes
+        );
         for (index, (_, payload)) in second.iter().enumerate() {
             assert_eq!(seq_of(payload), index as u32, "second batch order at {index}");
             assert_eq!(payload, &second_expected[index]);

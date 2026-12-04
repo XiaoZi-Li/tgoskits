@@ -931,6 +931,7 @@ fn max_payload_len(remote: IpAddress) -> usize {
 mod tests {
     use super::*;
     use crate::options::{Configurable, GetSocketOption, SetSocketOption};
+    use std::println;
 
     fn get_receive_buffer(socket: &UdpSocket) -> usize {
         let mut value = 0;
@@ -940,10 +941,11 @@ mod tests {
         value
     }
 
-    fn set_receive_buffer(socket: &UdpSocket, value: usize) {
+    fn set_receive_buffer(socket: &UdpSocket, value: usize) -> usize {
         socket
             .set_option(SetSocketOption::ReceiveBuffer(&value))
             .unwrap();
+        get_receive_buffer(socket)
     }
 
     #[test]
@@ -951,16 +953,21 @@ mod tests {
         let a = UdpSocket::new();
         let b = UdpSocket::new();
 
-        set_receive_buffer(&a, 8 * 1024);
-        set_receive_buffer(&b, 128 * 1024);
+        println!("socket-a request=  8192 readback={}", set_receive_buffer(&a, 8 * 1024));
+        println!("socket-b request=131072 readback={}", set_receive_buffer(&b, 128 * 1024));
         assert_eq!(get_receive_buffer(&a), 16 * 1024);
         assert_eq!(get_receive_buffer(&b), 256 * 1024);
 
-        set_receive_buffer(&a, 32 * 1024);
+        println!(
+            "socket-a request= 32768 readback={} ; socket-b stays {}",
+            set_receive_buffer(&a, 32 * 1024),
+            get_receive_buffer(&b)
+        );
         assert_eq!(get_receive_buffer(&a), 64 * 1024);
         assert_eq!(get_receive_buffer(&b), 256 * 1024);
 
-        set_receive_buffer(&a, 1024);
+        println!("socket-a request=  1024 readback={}", set_receive_buffer(&a, 1024));
         assert_eq!(get_receive_buffer(&a), 2304);
+        println!("=> per-socket accounting and Linux readback rule hold");
     }
 }
