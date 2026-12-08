@@ -249,6 +249,15 @@ pub struct Ipv4MulticastMembership {
     pub interface: Ipv4MulticastInterface,
 }
 
+/// Linux-compatible `struct linger` payload for `SO_LINGER`.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct Linger {
+    /// Whether lingering close behavior is enabled (`l_onoff`).
+    pub onoff: bool,
+    /// Seconds to wait during close (`l_linger`); zero requests an abortive close.
+    pub linger: i32,
+}
+
 define_options! {
     // ---- Socket level options (SO_*) ----
     ReuseAddress(bool),
@@ -258,6 +267,7 @@ define_options! {
     SendBuffer(usize),
     ReceiveBuffer(usize),
     KeepAlive(bool),
+    Linger(Linger),
     SendTimeout(Duration),
     ReceiveTimeout(Duration),
     SendBufferForce(usize),

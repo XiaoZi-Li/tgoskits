@@ -919,8 +919,27 @@ impl Drop for TcpSocket {
             LISTEN_TABLE.unlisten(endpoint);
         }
 
+        // SO_LINGER with a zero wait requests an abortive close: send RST
+        // instead of the normal FIN teardown. The peer must observe a reset
+        // even when the send queue is already empty.
+        let linger = self.general.linger();
+        let abortive = linger.onoff && linger.linger == 0;
+
         let should_orphan = self.with_smol_socket(|socket| {
             let state = socket.state();
+            if abortive {
+                if !matches!(
+                    state,
+                    smol::State::Closed | smol::State::Listen | smol::State::TimeWait
+                ) {
+                    debug!("TCP socket {}: abortive close on zero linger", self.handle);
+                    socket.abort();
+                }
+                // Keep the handle in the socket set long enough for the poll
+                // path to emit the RST; the orphan reaper removes it on the
+                // next cycle because the socket is already Closed.
+                return true;
+            }
             let should_orphan = matches!(
                 state,
                 smol::State::Established
@@ -1185,6 +1204,7 @@ mod tests {
     };
 
     use super::*;
+    use crate::options::Linger;
 
     struct TcpPair([TcpSocket; 2]);
 
@@ -1291,5 +1311,122 @@ mod tests {
 
             assert_eq!(socket.state.get(), State::Connected);
         }
+    }
+
+    #[test]
+    fn linger_roundtrip_and_validation() {
+        let socket = TcpSocket::new();
+
+        let mut readback = Linger::default();
+        socket
+            .get_option(GetSocketOption::Linger(&mut readback))
+            .unwrap();
+        assert!(!readback.onoff);
+        assert_eq!(readback.linger, 0);
+
+        let set = Linger {
+            onoff: true,
+            linger: 5,
+        };
+        socket.set_option(SetSocketOption::Linger(&set)).unwrap();
+        socket
+            .get_option(GetSocketOption::Linger(&mut readback))
+            .unwrap();
+        assert!(readback.onoff);
+        assert_eq!(readback.linger, 5);
+
+        let negative = Linger {
+            onoff: true,
+            linger: -1,
+        };
+        assert!(
+            socket
+                .set_option(SetSocketOption::Linger(&negative))
+                .is_err()
+        );
+        // A rejected set leaves the previous value untouched.
+        socket
+            .get_option(GetSocketOption::Linger(&mut readback))
+            .unwrap();
+        assert!(readback.onoff);
+        assert_eq!(readback.linger, 5);
+
+        let off = Linger::default();
+        socket.set_option(SetSocketOption::Linger(&off)).unwrap();
+        socket
+            .get_option(GetSocketOption::Linger(&mut readback))
+            .unwrap();
+        assert!(!readback.onoff);
+        assert_eq!(readback.linger, 0);
+    }
+
+    fn connect_pair_on_loopback(
+        receiver: &TcpSocket,
+        sender: &TcpSocket,
+        interface: &mut Interface,
+        device: &mut Loopback,
+        now: Instant,
+        port: u16,
+    ) {
+        let address = Ipv4Address::new(127, 0, 0, 1);
+        interface.update_ip_addrs(|addrs| addrs.push(IpCidr::new(address.into(), 8)).unwrap());
+        receiver.with_smol_socket(|socket| socket.listen((address, port)).unwrap());
+        sender.with_smol_socket(|socket| {
+            socket
+                .connect(interface.context(), (address, port), port + 1)
+                .unwrap();
+        });
+        poll_tcp_pair(interface, device, now);
+        receiver.state.set(State::Connected);
+    }
+
+    #[test]
+    fn zero_linger_close_resets_peer() {
+        let receiver = TcpSocket::new();
+        let sender = TcpSocket::new();
+        let now = Instant::from_millis(0);
+        let mut device = Loopback::new(Medium::Ip);
+        let mut interface = Interface::new(Config::new(HardwareAddress::Ip), &mut device, now);
+        connect_pair_on_loopback(&receiver, &sender, &mut interface, &mut device, now, 32130);
+
+        sender.with_smol_socket(|socket| assert_eq!(socket.send_slice(&[0x5a; 16]), Ok(16)));
+        poll_tcp_pair(&mut interface, &mut device, now);
+        assert_eq!(receiver.with_smol_socket(|socket| socket.recv_queue()), 16);
+
+        let linger = Linger {
+            onoff: true,
+            linger: 0,
+        };
+        sender.set_option(SetSocketOption::Linger(&linger)).unwrap();
+        drop(sender);
+        poll_tcp_pair(&mut interface, &mut device, now);
+
+        // RST tears the connection down immediately; a normal FIN would leave
+        // the peer in CloseWait with the received bytes still queued.
+        receiver.with_smol_socket(|socket| {
+            assert_eq!(socket.state(), smol::State::Closed);
+        });
+        receiver.with_smol_socket(|socket| socket.abort());
+    }
+
+    #[test]
+    fn normal_close_keeps_fin_teardown() {
+        let receiver = TcpSocket::new();
+        let sender = TcpSocket::new();
+        let now = Instant::from_millis(0);
+        let mut device = Loopback::new(Medium::Ip);
+        let mut interface = Interface::new(Config::new(HardwareAddress::Ip), &mut device, now);
+        connect_pair_on_loopback(&receiver, &sender, &mut interface, &mut device, now, 32140);
+
+        sender.with_smol_socket(|socket| assert_eq!(socket.send_slice(&[0x5a; 16]), Ok(16)));
+        poll_tcp_pair(&mut interface, &mut device, now);
+        drop(sender);
+        poll_tcp_pair(&mut interface, &mut device, now);
+
+        receiver.with_smol_socket(|socket| {
+            assert_eq!(socket.state(), smol::State::CloseWait);
+            assert_eq!(socket.recv_queue(), 16);
+        });
+        receiver.with_smol_socket(|socket| socket.abort());
     }
 }

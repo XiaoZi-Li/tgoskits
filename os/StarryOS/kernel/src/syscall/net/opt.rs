@@ -316,8 +316,8 @@ fn ensure_ipv6_socket(socket: &Socket) -> StarryResult<()> {
 mod conv {
     use core::mem::{align_of, size_of};
 
-    use ax_net::options::UnixCredentials;
-    use linux_raw_sys::{general::timeval, net::ucred};
+    use ax_net::options::{Linger, UnixCredentials};
+    use linux_raw_sys::{general::timeval, net::{linger, ucred}};
 
     use crate::{StarryError, StarryResult, time::TimeValueLike};
 
@@ -336,12 +336,39 @@ mod conv {
         gid: u32,
     }
 
+    #[repr(C)]
+    #[derive(Clone, Copy, bytemuck::NoUninit)]
+    pub struct LingerOutput {
+        l_onoff: i32,
+        l_linger: i32,
+    }
+
     const _: () = {
         assert!(size_of::<TimevalOutput>() == size_of::<timeval>());
         assert!(align_of::<TimevalOutput>() == align_of::<timeval>());
         assert!(size_of::<UcredOutput>() == size_of::<ucred>());
         assert!(align_of::<UcredOutput>() == align_of::<ucred>());
+        assert!(size_of::<LingerOutput>() == size_of::<linger>());
+        assert!(align_of::<LingerOutput>() == align_of::<linger>());
     };
+
+    pub struct LingerConv;
+
+    impl LingerConv {
+        pub fn sys_to_rust(val: linger) -> StarryResult<Linger> {
+            Ok(Linger {
+                onoff: val.l_onoff != 0,
+                linger: val.l_linger,
+            })
+        }
+
+        pub fn rust_to_sys(val: Linger) -> StarryResult<LingerOutput> {
+            Ok(LingerOutput {
+                l_onoff: val.onoff as i32,
+                l_linger: val.linger,
+            })
+        }
+    }
 
     pub struct Int<T>(T);
 
@@ -415,6 +442,7 @@ macro_rules! call_dispatch {
             (SOL_SOCKET, SO_DONTROUTE) => DontRoute as IntBool,   // stored but routing logic ignores it
             (SOL_SOCKET, SO_SNDBUF) => SendBuffer as Int<usize>,  // TODO: set is no-op, smoltcp uses fixed buffer
             (SOL_SOCKET, SO_RCVBUF) => ReceiveBuffer as Int<usize>,// TODO: set is no-op, smoltcp uses fixed buffer
+            (SOL_SOCKET, SO_LINGER) => Linger as LingerConv,
             (SOL_SOCKET, SO_KEEPALIVE) => KeepAlive as IntBool,
             (SOL_SOCKET, SO_RCVTIMEO) => ReceiveTimeout as Duration,
             (SOL_SOCKET, SO_SNDTIMEO) => SendTimeout as Duration,

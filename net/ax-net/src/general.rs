@@ -20,7 +20,7 @@ use crate::{
     NetError, NetResult,
     config::{DeviceBinding, InterfaceId},
     get_service, interface_by_id,
-    options::{Configurable, GetSocketOption, SetSocketOption},
+    options::{Configurable, GetSocketOption, Linger, SetSocketOption},
 };
 
 const SO_PRIORITY_UNPRIVILEGED_MAX: i32 = 6;
@@ -62,6 +62,11 @@ pub(crate) struct GeneralOptions {
     /// queue scheduling is not modeled yet.
     priority: AtomicI32,
 
+    /// SO_LINGER enable flag (`l_onoff`).
+    linger_onoff: AtomicBool,
+    /// SO_LINGER wait time in seconds (`l_linger`).
+    linger_secs: AtomicI32,
+
     /// Socket type: SOCK_STREAM (1), SOCK_DGRAM (2), SOCK_RAW (3).
     socket_type: AtomicI32,
     /// Socket domain: AF_INET (2), AF_UNIX (1), AF_VSOCK (40).
@@ -90,6 +95,9 @@ impl GeneralOptions {
             recv_tos: AtomicBool::new(false),
             recv_traffic_class: AtomicBool::new(false),
             priority: AtomicI32::new(0),
+
+            linger_onoff: AtomicBool::new(false),
+            linger_secs: AtomicI32::new(0),
 
             socket_type: AtomicI32::new(socket_type),
             domain,
@@ -182,6 +190,17 @@ impl GeneralOptions {
         self.priority.load(Ordering::Relaxed)
     }
 
+    /// Returns the configured SO_LINGER state.
+    ///
+    /// The two fields are stored independently, mirroring Linux, so a readback
+    /// may observe a set that is still in flight.
+    pub fn linger(&self) -> Linger {
+        Linger {
+            onoff: self.linger_onoff.load(Ordering::Relaxed),
+            linger: self.linger_secs.load(Ordering::Relaxed),
+        }
+    }
+
     /// Updates SO_PRIORITY using Linux's ordinary unprivileged range.
     pub fn set_priority(&self, priority: i32) -> NetResult<()> {
         if !(0..=SO_PRIORITY_UNPRIVILEGED_MAX).contains(&priority) {
@@ -238,6 +257,9 @@ impl Configurable for GeneralOptions {
             }
             O::Priority(priority) => {
                 **priority = self.priority();
+            }
+            O::Linger(linger) => {
+                **linger = self.linger();
             }
             O::SocketType(t) => {
                 **t = self.socket_type.load(Ordering::Relaxed);
@@ -307,6 +329,13 @@ impl Configurable for GeneralOptions {
             }
             O::Priority(priority) => {
                 self.set_priority(*priority)?;
+            }
+            O::Linger(linger) => {
+                if linger.linger < 0 {
+                    return Err(NetError::InvalidInput);
+                }
+                self.linger_onoff.store(linger.onoff, Ordering::Relaxed);
+                self.linger_secs.store(linger.linger, Ordering::Relaxed);
             }
             O::SocketType(_) | O::SocketProtocol(_) | O::SocketDomain(_) => {
                 // Read-only options
