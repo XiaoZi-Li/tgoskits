@@ -911,7 +911,15 @@ pub fn close_file_like(fd: c_int) -> StarryResult {
     let removed = current_fd_table().write().remove(fd as usize);
     if let Some(f) = removed {
         debug!("close_file_like <= count: {}", Arc::strong_count(&f.inner));
-        release_locks_on_close(f);
+        finish_close(f, |fd| {
+            // Only the last open-file reference may wait. Concurrent closes
+            // race through into_inner, never through a refcount observation.
+            if let Ok(socket) = fd.inner.downcast_arc::<Socket>()
+                && let Some(mut socket) = Arc::into_inner(socket)
+            {
+                socket.linger_on_close();
+            }
+        });
         return Ok(());
     }
     Err(StarryError::BadFileDescriptor)
@@ -961,6 +969,10 @@ fn notify_close_write(fd: &FileDescriptor) {
 /// pre-drop wake would leave the waiter to re-check, see the OFD's
 /// `Weak` still alive, and sleep forever.
 pub fn release_locks_on_close(fd: FileDescriptor) {
+    finish_close(fd, drop);
+}
+
+fn finish_close(fd: FileDescriptor, release: impl FnOnce(FileDescriptor)) {
     let key = fd.inner.inode_key();
     let owner = current_user_task().as_thread().proc_data.identity().id();
     // Linux `filp_flush` runs `f_op->flush` on every fd-closing path (explicit
@@ -975,7 +987,7 @@ pub fn release_locks_on_close(fd: FileDescriptor) {
             crate::syscall::release_flock_lock(k, &fd.inner);
         }
     }
-    drop(fd);
+    release(fd);
     if let Some(k) = key {
         crate::syscall::wake_lock_waiters(k);
         crate::syscall::wake_flock_waiters(k);
