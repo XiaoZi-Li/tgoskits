@@ -90,6 +90,17 @@ impl Socket {
         }
     }
 
+    /// Called only after explicit final close has released the descriptor table.
+    pub(super) fn linger_on_close(&mut self) {
+        if let SocketInner::Tcp(tcp) = &mut self.inner
+            && let Some((timeout, wait)) = tcp.start_linger()
+        {
+            // A signal or expiry ends the synchronous wait. Drop hands any
+            // remaining FIN/ACK work to the protocol executor in all cases.
+            let _ = block_on_user_timeout(&current_user_task(), Some(timeout), wait);
+        }
+    }
+
     /// Copies a task-owned source into kernel memory before entering ax-net.
     ///
     /// Some transports invoke `Read` callbacks while holding IRQ-safe spin
