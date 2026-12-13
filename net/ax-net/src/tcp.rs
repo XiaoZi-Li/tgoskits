@@ -74,6 +74,21 @@ const TCP_INFO_DEFAULT_PMTU: u32 = 1500;
 const TCP_INFO_INITIAL_RTO_MICROS: u32 = 1_000_000;
 const TCP_INFO_DEFAULT_REORDERING: u32 = 3;
 
+/// Terminal receive state shared by all aliases of one TCP connection.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PeerEnd {
+    Open,
+    Fin,
+    ResetPending,
+    ResetConsumed,
+}
+
+#[derive(Clone, Copy)]
+enum ResetAccess {
+    Inspect,
+    Consume,
+}
+
 /// A TCP socket that provides POSIX-like APIs.
 pub struct TcpSocket {
     /// Public high-level socket state gate.
@@ -93,8 +108,8 @@ pub struct TcpSocket {
     general: GeneralOptions,
     /// Pending Linux errno-style connection error.
     pending_error: AtomicI32,
-    /// One terminal reset error is shared by recv, send and SO_ERROR.
-    reset_consumed: AtomicBool,
+    /// Acquired only under the socket-set lock on a terminal path.
+    peer_end: RawSpinLock<PeerEnd>,
     /// The listen table reads this policy when it creates a child.
     linger: Arc<RawSpinLock<Linger>>,
     /// TCP_KEEPIDLE value in seconds.
@@ -135,7 +150,7 @@ impl TcpSocket {
 
             general: GeneralOptions::new(1, 2, 6), // SOCK_STREAM
             pending_error: AtomicI32::new(0),
-            reset_consumed: AtomicBool::new(false),
+            peer_end: RawSpinLock::new(PeerEnd::Open),
             linger: Arc::new(RawSpinLock::new(Linger::default())),
             keep_idle_secs: AtomicU32::new(TCP_KEEPIDLE_DEFAULT_SECS),
             keep_interval_secs: AtomicU32::new(TCP_KEEPINTVL_DEFAULT_SECS),
@@ -177,7 +192,7 @@ impl TcpSocket {
 
             general: GeneralOptions::new(1, 2, 6), // SOCK_STREAM
             pending_error: AtomicI32::new(0),
-            reset_consumed: AtomicBool::new(false),
+            peer_end: RawSpinLock::new(PeerEnd::Open),
             linger: Arc::new(RawSpinLock::new(linger)),
             keep_idle_secs: AtomicU32::new(TCP_KEEPIDLE_DEFAULT_SECS),
             keep_interval_secs: AtomicU32::new(TCP_KEEPINTVL_DEFAULT_SECS),
@@ -343,19 +358,30 @@ impl TcpSocket {
         events
     }
 
-    // A received reset clears the tuple without recording a FIN. smoltcp's
-    // peek distinguishes this from orderly EOF without consuming queued data.
-    fn peer_reset(&self, socket: &mut smol::Socket) -> bool {
-        socket.state() == smol::State::Closed
-            && self.state.get() == State::Connected
-            && socket.remote_endpoint().is_none()
-            && matches!(socket.peek(1), Err(smol::RecvError::InvalidState))
-    }
+    /// Observe termination under the socket-set lock. A queued byte survives
+    /// a reset, so receive-buffer contents cannot identify the close reason.
+    /// Remember a FIN before LAST-ACK or TIME-WAIT loses the endpoint.
+    fn peer_end(&self, socket: &smol::Socket, access: ResetAccess) -> PeerEnd {
+        use smol::State as Tcp;
 
-    fn take_reset(&self, socket: &mut smol::Socket) -> bool {
-        // The socket-set lock serializes observation of the TCP state. This
-        // bit only records which operation claimed the one-shot error.
-        self.peer_reset(socket) && !self.reset_consumed.swap(true, Ordering::Relaxed)
+        let observed = match socket.state() {
+            Tcp::CloseWait | Tcp::LastAck | Tcp::Closing | Tcp::TimeWait => PeerEnd::Fin,
+            Tcp::Closed
+                if self.state.get() == State::Connected && socket.remote_endpoint().is_none() =>
+            {
+                PeerEnd::ResetPending
+            }
+            _ => return PeerEnd::Open,
+        };
+        let mut end = self.peer_end.lock();
+        if *end == PeerEnd::Open {
+            *end = observed;
+        }
+        let current = *end;
+        if current == PeerEnd::ResetPending && matches!(access, ResetAccess::Consume) {
+            *end = PeerEnd::ResetConsumed;
+        }
+        current
     }
 
     /// Begin a graceful final close if positive linger is enabled. The caller
@@ -392,9 +418,10 @@ impl TcpSocket {
                     && (!socket.may_recv() || socket.can_recv()),
             );
             events.set(IoEvents::OUT, !socket.may_send() || socket.can_send());
-            if self.peer_reset(socket) {
+            let end = self.peer_end(socket, ResetAccess::Inspect);
+            if matches!(end, PeerEnd::ResetPending | PeerEnd::ResetConsumed) {
                 events.insert(IoEvents::HUP | IoEvents::RDHUP);
-                events.set(IoEvents::ERR, !self.reset_consumed.load(Ordering::Relaxed));
+                events.set(IoEvents::ERR, end == PeerEnd::ResetPending);
             }
         });
         events
@@ -417,11 +444,13 @@ impl Configurable for TcpSocket {
         use GetSocketOption as O;
 
         if let O::Error(error) = option {
-            **error = if self.with_smol_socket(|socket| self.take_reset(socket)) {
-                syscalls::Errno::ECONNRESET.into_raw()
-            } else {
-                self.pending_error.swap(0, Ordering::AcqRel)
-            };
+            **error = self.with_smol_socket(|socket| {
+                if self.peer_end(socket, ResetAccess::Consume) == PeerEnd::ResetPending {
+                    syscalls::Errno::ECONNRESET.into_raw()
+                } else {
+                    self.pending_error.swap(0, Ordering::AcqRel)
+                }
+            });
             return Ok(true);
         }
 
@@ -688,11 +717,12 @@ impl SocketOps for TcpSocket {
         }
         request_poll();
         let result = self.with_smol_socket(|socket| {
-            if self.take_reset(socket) {
-                Err(NetError::ConnectionReset)
-            } else if self.peer_reset(socket) {
-                Err(NetError::BrokenPipe)
-            } else if !socket.is_active() {
+            match self.peer_end(socket, ResetAccess::Consume) {
+                PeerEnd::ResetPending => return Err(NetError::ConnectionReset),
+                PeerEnd::ResetConsumed => return Err(NetError::BrokenPipe),
+                PeerEnd::Open | PeerEnd::Fin => {}
+            }
+            if !socket.is_active() {
                 Err(NetError::NotConnected)
             } else if !socket.can_send() {
                 Err(NetError::WouldBlock)
@@ -762,7 +792,7 @@ impl SocketOps for TcpSocket {
                     }
                     Ok(total)
                 }
-            } else if self.take_reset(socket) {
+            } else if self.peer_end(socket, ResetAccess::Consume) == PeerEnd::ResetPending {
                 Err(NetError::ConnectionReset)
             } else if !socket.may_recv() {
                 Ok(0)
@@ -855,6 +885,9 @@ impl SocketOps for TcpSocket {
                     if how.has_write() {
                         self.with_smol_socket(|socket| {
                             debug!("TCP socket {}: shutting down write side", self.handle);
+                            // Record a passive close even if the final ACK arrives
+                            // before the application polls or reads again.
+                            self.peer_end(socket, ResetAccess::Inspect);
                             socket.close();
                         });
                         request_poll();
