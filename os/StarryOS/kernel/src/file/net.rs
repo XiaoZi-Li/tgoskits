@@ -90,17 +90,6 @@ impl Socket {
         }
     }
 
-    /// Called only after explicit final close has released the descriptor table.
-    pub(super) fn linger_on_close(&mut self) {
-        if let SocketInner::Tcp(tcp) = &mut self.inner
-            && let Some((timeout, wait)) = tcp.start_linger()
-        {
-            // A signal or expiry ends the synchronous wait. Drop hands any
-            // remaining FIN/ACK work to the protocol executor in all cases.
-            let _ = block_on_user_timeout(&current_user_task(), Some(timeout), wait);
-        }
-    }
-
     /// Copies a task-owned source into kernel memory before entering ax-net.
     ///
     /// Some transports invoke `Read` callbacks while holding IRQ-safe spin
@@ -813,6 +802,21 @@ impl Deref for Socket {
 }
 
 impl FileLike for Socket {
+    fn release_on_close(self: Arc<Self>) {
+        // Concurrent closes transfer ownership once. An in-flight I/O
+        // reference keeps the socket alive for asynchronous teardown.
+        let Some(mut socket) = Arc::into_inner(self) else {
+            return;
+        };
+        if let SocketInner::Tcp(tcp) = &mut socket.inner
+            && let Some((timeout, wait)) = tcp.start_linger()
+        {
+            // A signal or timeout ends only the wait. Drop hands remaining
+            // FIN/ACK processing to the protocol executor.
+            let _ = block_on_user_timeout(&current_user_task(), Some(timeout), wait);
+        }
+    }
+
     fn validate_write_access(&self) -> StarryResult {
         Ok(())
     }
