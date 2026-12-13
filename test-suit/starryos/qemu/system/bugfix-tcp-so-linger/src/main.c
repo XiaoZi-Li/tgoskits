@@ -2,6 +2,7 @@
 #include <arpa/inet.h>
 #include <errno.h>
 #include <poll.h>
+#include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <sys/socket.h>
@@ -109,11 +110,91 @@ static void close_pair(int listener, struct sockaddr_in *addr, int reset, int ta
     CHECK(close(client) == 0);
 }
 
+static int socket_error(int fd)
+{
+    int error = -1;
+    socklen_t len = sizeof(error);
+    CHECK(syscall(SYS_getsockopt, fd, SOL_SOCKET, SO_ERROR, &error, &len) == 0);
+    CHECK(len == sizeof(error));
+    return error;
+}
+
+enum reset_reader { RECV_FIRST, ERROR_FIRST, SEND_FIRST };
+
+static void queued_reset(int listener, struct sockaddr_in *addr, enum reset_reader first)
+{
+    set_linger(listener, 1, 0);
+    int client = socket(AF_INET, SOCK_STREAM, 0);
+    CHECK(client >= 0);
+    CHECK(connect(client, (struct sockaddr *)addr, sizeof(*addr)) == 0);
+    int peer = accept(listener, NULL, NULL);
+    CHECK(peer >= 0);
+    char byte;
+    CHECK(send(peer, "q", 1, MSG_NOSIGNAL) == 1);
+    // Prove that the byte has arrived but leave it queued across the RST.
+    CHECK(recv(client, &byte, 1, MSG_PEEK) == 1 && byte == 'q');
+    CHECK(syscall(SYS_close, peer) == 0);
+
+    // Wait for termination, not POLLIN, which is already true.
+    struct pollfd p = {.fd = client, .events = POLLRDHUP};
+    CHECK(poll(&p, 1, 3000) == 1);
+    CHECK((p.revents & (POLLERR | POLLHUP)) == (POLLERR | POLLHUP));
+    if (first == ERROR_FIRST)
+        CHECK(socket_error(client) == ECONNRESET);
+    if (first == SEND_FIRST)
+        CHECK(send(client, "s", 1, MSG_NOSIGNAL) == -1 && errno == ECONNRESET);
+    CHECK(recv(client, &byte, 1, 0) == 1 && byte == 'q');
+    if (first == RECV_FIRST)
+        CHECK(recv(client, &byte, 1, 0) == -1 && errno == ECONNRESET);
+    CHECK(poll(&p, 1, 0) == 1 && (p.revents & POLLHUP) && !(p.revents & POLLERR));
+    CHECK(socket_error(client) == 0);
+    CHECK(recv(client, &byte, 1, 0) == 0);
+    CHECK(send(client, "s", 1, MSG_NOSIGNAL) == -1 && errno == EPIPE);
+    CHECK(close(client) == 0);
+    printf("PASS queued byte + RST: consumed once by %s\n",
+           first == RECV_FIRST ? "recv" : first == ERROR_FIRST ? "SO_ERROR" : "send");
+}
+
 static long long now_ms(void)
 {
     struct timespec t;
     CHECK(clock_gettime(CLOCK_MONOTONIC, &t) == 0);
     return t.tv_sec * 1000LL + t.tv_nsec / 1000000;
+}
+
+struct closer {
+    int fd;
+    pthread_barrier_t *gate;
+    long long elapsed;
+};
+
+static void *close_alias(void *arg)
+{
+    struct closer *c = arg;
+    int status = pthread_barrier_wait(c->gate);
+    CHECK(status == 0 || status == PTHREAD_BARRIER_SERIAL_THREAD);
+    long long start = now_ms();
+    CHECK(syscall(SYS_close, c->fd) == 0);
+    c->elapsed = now_ms() - start;
+    return NULL;
+}
+
+// Both tasks start with a valid descriptor. Only the final reference waits.
+static long long close_both(int fd)
+{
+    pthread_barrier_t gate;
+    CHECK(pthread_barrier_init(&gate, NULL, 2) == 0);
+    struct closer a = {.fd = fd, .gate = &gate};
+    struct closer b = {.fd = dup(fd), .gate = &gate};
+    CHECK(b.fd >= 0);
+    pthread_t task;
+    CHECK(pthread_create(&task, NULL, close_alias, &b) == 0);
+    close_alias(&a);
+    CHECK(pthread_join(task, NULL) == 0);
+    CHECK(pthread_barrier_destroy(&gate) == 0);
+    printf("concurrent close_ms=%lld,%lld\n", a.elapsed, b.elapsed);
+    CHECK((a.elapsed >= 900) != (b.elapsed >= 900));
+    return a.elapsed > b.elapsed ? a.elapsed : b.elapsed;
 }
 
 static void positive_linger(int listener, struct sockaddr_in *addr, int backpressure)
@@ -146,9 +227,14 @@ static void positive_linger(int listener, struct sockaddr_in *addr, int backpres
         }
         CHECK(queued > 0);
     }
-    long long start = now_ms();
-    CHECK(syscall(SYS_close, peer) == 0);
-    long long elapsed = now_ms() - start;
+    long long elapsed;
+    if (backpressure) {
+        elapsed = close_both(peer);
+    } else {
+        long long start = now_ms();
+        CHECK(syscall(SYS_close, peer) == 0);
+        elapsed = now_ms() - start;
+    }
     printf("linger=(1,1) queued=%zu close_ms=%lld\n", queued, elapsed);
     CHECK(backpressure ? (elapsed >= 900 && elapsed < 4000) : elapsed < 900);
     // Expiry ends the wait, not the transfer. Reopening the window must
@@ -186,6 +272,9 @@ int main(void)
     close_pair(listener, &addr, 1, 1);
     positive_linger(listener, &addr, 0);
     positive_linger(listener, &addr, 1);
+    queued_reset(listener, &addr, RECV_FIRST);
+    queued_reset(listener, &addr, ERROR_FIRST);
+    queued_reset(listener, &addr, SEND_FIRST);
     CHECK(close(listener) == 0);
     puts("PASS TCP SO_LINGER");
     return 0;
