@@ -343,6 +343,14 @@ pub trait FileLike: Pollable + DowncastSync {
     /// registration (`mqueue_flush_file`, ipc/mqueue.c:658).
     fn on_close(&self, _owner: PidIdentityId) {}
 
+    /// Release the reference removed by an explicit close after the fd table
+    /// lock and per-descriptor cleanup. This can sleep in task context.
+    /// Shared descriptions must defer final work until the last owner.
+    /// Implicit releases (including process exit) use ordinary drop instead.
+    fn release_on_close(self: Arc<Self>) {
+        drop(self);
+    }
+
     fn from_fd(fd: c_int) -> StarryResult<Arc<Self>>
     where
         Self: Sized + 'static,
@@ -911,15 +919,7 @@ pub fn close_file_like(fd: c_int) -> StarryResult {
     let removed = current_fd_table().write().remove(fd as usize);
     if let Some(f) = removed {
         debug!("close_file_like <= count: {}", Arc::strong_count(&f.inner));
-        finish_close(f, |fd| {
-            // Only the last open-file reference may wait. Concurrent closes
-            // race through into_inner, never through a refcount observation.
-            if let Ok(socket) = fd.inner.downcast_arc::<Socket>()
-                && let Some(mut socket) = Arc::into_inner(socket)
-            {
-                socket.linger_on_close();
-            }
-        });
+        finish_close(f, FileLike::release_on_close);
         return Ok(());
     }
     Err(StarryError::BadFileDescriptor)
@@ -972,7 +972,7 @@ pub fn release_locks_on_close(fd: FileDescriptor) {
     finish_close(fd, drop);
 }
 
-fn finish_close(fd: FileDescriptor, release: impl FnOnce(FileDescriptor)) {
+fn finish_close(fd: FileDescriptor, release: impl FnOnce(Arc<dyn FileLike>)) {
     let key = fd.inner.inode_key();
     let owner = current_user_task().as_thread().proc_data.identity().id();
     // Linux `filp_flush` runs `f_op->flush` on every fd-closing path (explicit
@@ -987,7 +987,7 @@ fn finish_close(fd: FileDescriptor, release: impl FnOnce(FileDescriptor)) {
             crate::syscall::release_flock_lock(k, &fd.inner);
         }
     }
-    release(fd);
+    release(fd.inner);
     if let Some(k) = key {
         crate::syscall::wake_lock_waiters(k);
         crate::syscall::wake_flock_waiters(k);
