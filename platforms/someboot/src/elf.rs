@@ -81,7 +81,7 @@ pub unsafe fn apply_reloc(
         let Some(target_end) = target.checked_add(size_of::<usize>()) else {
             return false;
         };
-        if reloc.r_info != u64::from(r_type)
+        if u64::from(reloc.r_info) != u64::from(r_type)
             || !target.is_multiple_of(align_of::<usize>())
             || target < writable.start
             || target_end > writable.end
