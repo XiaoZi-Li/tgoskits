@@ -318,7 +318,7 @@ mod tests {
             let base = shm.as_mut_ptr() as usize;
             let magic = SHM_MAGIC.to_le_bytes();
             let version = SHM_VERSION.to_le_bytes();
-            let mut bytes = unsafe { core::slice::from_raw_parts_mut(base as *mut u8, 16) };
+            let bytes = unsafe { core::slice::from_raw_parts_mut(base as *mut u8, 16) };
             bytes[..4].copy_from_slice(&magic);
             bytes[4..8].copy_from_slice(&version);
             let mut doorbell = vec![0u32; 2];
@@ -349,6 +349,15 @@ mod tests {
             PushResult::Pushed { kicked: true }
         );
         assert_eq!(h.doorbell[0], 1);
+        // The host and firmware use separate rings. Model the firmware
+        // consuming the TX record and publishing the same bytes on RX.
+        let record = record_len(frame.len());
+        let base = h.shm.as_ptr() as usize;
+        for i in 0..record {
+            let value = unsafe { *(base as *const u8).add(SHM_TO_FW_DATA + i) };
+            unsafe { *((base as *mut u8).add(SHM_TO_HOST_DATA + i)) = value };
+        }
+        h.write_word(SHM_TO_HOST_CTRL + SHM_HEAD_OFF, record as u32);
         assert_eq!(
             h.transport.pop_frame().unwrap(),
             Some(frame),
@@ -363,9 +372,11 @@ mod tests {
         // Place the producer head three bytes below the ring end; pushing a
         // frame must split both its length word and payload across the wrap.
         let start = TO_FW_SIZE - 3;
-        h.write_word(SHM_TO_FW_CTRL + SHM_HEAD_OFF, start);
-        h.write_word(SHM_TO_FW_CTRL + SHM_TAIL_OFF, 0);
         let frame = build_frame(0, 0, PKT_DATA, b"wrap-boundary-payload");
+        let record = record_len(frame.len());
+        h.write_word(SHM_TO_FW_CTRL + SHM_HEAD_OFF, start);
+        // Leave one record of consumed space so the wrapped record fits.
+        h.write_word(SHM_TO_FW_CTRL + SHM_TAIL_OFF, record as u32);
         assert!(matches!(
             h.transport.push_frame(&frame),
             PushResult::Pushed { .. }
