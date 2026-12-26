@@ -6,6 +6,7 @@ use crab_usb::{EventHandler, USBHost, usb_if::Speed};
     feature = "rockchip-dwc-xhci",
     feature = "rockchip-ehci",
     feature = "sg2002-dwc2",
+    feature = "esp32s31-dwc2",
     feature = "xhci-mmio"
 ))]
 use dma_api::{DeviceDma, DmaCoherency, DmaConstraints, DmaDeviceInfo, DmaDomainId};
@@ -22,6 +23,8 @@ use crate::{PciIrqRequirement, binding_info_from_pci};
 mod dwc;
 #[cfg(feature = "rockchip-ehci")]
 mod ehci;
+#[cfg(feature = "esp32s31-dwc2")]
+mod esp32s31_dwc2;
 #[cfg(feature = "sg2002-dwc2")]
 mod sg2002_dwc2;
 #[cfg(feature = "xhci-mmio")]
@@ -36,6 +39,7 @@ pub type UsbHostDeviceGuard = rdrive::DeviceGuard<PlatformUsbHost>;
     feature = "rockchip-dwc-xhci",
     feature = "rockchip-ehci",
     feature = "sg2002-dwc2",
+    feature = "esp32s31-dwc2",
     feature = "xhci-mmio",
     feature = "xhci-pci"
 ))]
@@ -61,6 +65,7 @@ mod runtime {
     feature = "rockchip-dwc-xhci",
     feature = "rockchip-ehci",
     feature = "sg2002-dwc2",
+    feature = "esp32s31-dwc2",
     feature = "xhci-mmio",
     feature = "xhci-pci"
 ))]
@@ -70,6 +75,7 @@ pub(crate) use runtime::usb_runtime;
     feature = "rockchip-dwc-xhci",
     feature = "rockchip-ehci",
     feature = "sg2002-dwc2",
+    feature = "esp32s31-dwc2",
     feature = "xhci-mmio"
 ))]
 pub(crate) fn usb_device_dma(coherency: DmaCoherency) -> DeviceDma {

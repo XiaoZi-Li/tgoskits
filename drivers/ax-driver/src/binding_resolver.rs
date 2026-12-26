@@ -16,6 +16,7 @@ use alloc::{format, vec::Vec};
     feature = "rockchip-dwmmc",
     feature = "rockchip-sdhci",
     feature = "sg2002-dwc2",
+    feature = "esp32s31-dwc2",
     feature = "starfive-jh7110-dwmmc",
     feature = "virtio-blk",
     feature = "xhci-mmio"
@@ -45,6 +46,7 @@ use crate::{BindingInfo, BindingIrq};
     feature = "rockchip-dwmmc",
     feature = "rockchip-sdhci",
     feature = "sg2002-dwc2",
+    feature = "esp32s31-dwc2",
     feature = "starfive-jh7110-dwmmc",
     feature = "virtio-blk",
     feature = "xhci-mmio"
@@ -81,6 +83,7 @@ pub(crate) fn dma_coherency_from_fdt(info: &FdtInfo<'_>) -> DmaCoherency {
     feature = "rockchip-dwmmc",
     feature = "rockchip-sdhci",
     feature = "sg2002-dwc2",
+    feature = "esp32s31-dwc2",
     feature = "starfive-jh7110-dwmmc",
     feature = "virtio-blk",
     feature = "xhci-mmio"
@@ -125,6 +128,7 @@ fn next_dma_parent<'a>(
     feature = "rockchip-dwmmc",
     feature = "rockchip-sdhci",
     feature = "sg2002-dwc2",
+    feature = "esp32s31-dwc2",
     feature = "starfive-jh7110-dwmmc",
     feature = "virtio-blk",
     feature = "xhci-mmio"
@@ -164,6 +168,7 @@ fn dma_mem_interconnect_phandle<'a>(
     feature = "rockchip-dwmmc",
     feature = "rockchip-sdhci",
     feature = "sg2002-dwc2",
+    feature = "esp32s31-dwc2",
     feature = "starfive-jh7110-dwmmc",
     feature = "virtio-blk",
     feature = "xhci-mmio"
