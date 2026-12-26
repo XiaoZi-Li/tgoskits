@@ -1182,6 +1182,7 @@ dependencies = [
 name = "ax-media"
 version = "0.1.0"
 dependencies = [
+ "ax-atomic",
  "ax-sync",
  "axpoll",
  "axpoll-set",
