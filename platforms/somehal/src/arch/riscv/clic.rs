@@ -32,6 +32,8 @@ const S31_UART0_INPUT: usize = 32;
 /// ESP-Hosted shared-memory doorbell from hart 0: matrix source 67, CLIC input 35.
 const S31_HOSTED_SOURCE: usize = 67;
 const S31_HOSTED_INPUT: usize = 35;
+const S31_USB_SOURCE: usize = 99;
+const S31_USB_INPUT: usize = 36;
 
 static S_BASE: AtomicUsize = AtomicUsize::new(0);
 
@@ -75,6 +77,7 @@ fn configure_s31_inputs() {
         Ok(mmio) => {
             route_s31_source(mmio.as_ptr(), S31_UART0_SOURCE, S31_UART0_INPUT);
             route_s31_source(mmio.as_ptr(), S31_HOSTED_SOURCE, S31_HOSTED_INPUT);
+            route_s31_source(mmio.as_ptr(), S31_USB_SOURCE, S31_USB_INPUT);
         }
         Err(err) => warn!("failed to map ESP32-S31 interrupt matrix: {err:?}"),
     }
@@ -94,6 +97,7 @@ fn configure_s31_inputs() {
 
         configure_s31_input(base, S31_UART0_INPUT);
         configure_s31_input(base, S31_HOSTED_INPUT);
+        configure_s31_input(base, S31_USB_INPUT);
     }
 }
 

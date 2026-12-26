@@ -46,6 +46,15 @@
         interrupts = <35 67 4>;
     };
 
+    usb0: usb@20300000 {
+        compatible = "espressif,esp32s31-usb-otghs", "espressif,esp32s31-usb-host";
+        reg = <0x20300000 0x00010000>;
+        interrupt-parent = <&clic>;
+        interrupts = <36 67 4>;
+        dr_mode = "host";
+        status = "okay";
+    };
+
     uart0: serial@2038a000 {
         compatible = "esp,esp32s3-uart";
         reg = <0x2038a000 0x1000>;
