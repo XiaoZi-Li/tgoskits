@@ -4,7 +4,8 @@ pub mod class;
 mod define;
 
 use alloc::{boxed::Box, vec::Vec};
-use core::sync::atomic::{AtomicI64, Ordering};
+use ax_atomic::AtomicI64;
+use core::sync::atomic::Ordering;
 
 use crate::{
     Result, V4l2Error,
@@ -751,7 +752,8 @@ fn round_to_range(v: i64, ctrl: &Ctrl) -> i64 {
 #[cfg(test)]
 mod tests {
     use alloc::boxed::Box;
-    use core::sync::atomic::{AtomicI64, Ordering};
+    use ax_atomic::AtomicI64;
+use core::sync::atomic::Ordering;
 
     use super::*;
     use crate::{

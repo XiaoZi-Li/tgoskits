@@ -6,6 +6,7 @@ license.workspace = true
 repository.workspace = true
 
 [dependencies]
+ax-atomic = { workspace = true }
 ax-sync = { workspace = true, features = ["sleep"] }
 axpoll = { workspace = true }
 axpoll-set = { workspace = true }

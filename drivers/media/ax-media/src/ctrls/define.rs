@@ -1,4 +1,4 @@
-use core::sync::atomic::AtomicI64;
+use ax_atomic::AtomicI64;
 
 use crate::{
     Result, V4l2Error,
